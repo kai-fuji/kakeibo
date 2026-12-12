@@ -87,6 +87,11 @@ export default function CandidatesPage() {
     setTimeout(() => setMessage(''), 3500)
   }
 
+  // 確定・却下などは先に画面へ反映して通信は裏でやる（タップの反応を即時にするため。
+  // 失敗したら load() でサーバーの状態に戻す）
+  const patchCandidate = (id, patch) =>
+    setCandidates((prev) => prev.map((x) => (x.id === id ? { ...x, ...patch } : x)))
+
   // ---- チャット一言入力 ----
   const submitChat = async (e) => {
     e.preventDefault()
@@ -150,27 +155,39 @@ export default function CandidatesPage() {
 
   const confirm = async (c) => {
     setError('')
+    if (!confirmForm.category) {
+      setError('カテゴリーが未定のため確定できません')
+      return
+    }
+    const payload = {
+      id: c.id,
+      action: 'confirm',
+      date: confirmForm.date,
+      amount: Number(confirmForm.amount),
+      category: confirmForm.category,
+      memo: confirmForm.memo,
+      payment_method: confirmForm.payment_method,
+      payer: confirmForm.payer,
+      items: textToItems(confirmForm.itemsText),
+    }
+    patchCandidate(c.id, {
+      status: 'confirmed',
+      date: payload.date,
+      amount: payload.amount,
+      category: payload.category,
+      store: payload.memo,
+      paymentMethod: payload.payment_method,
+      payer: payload.payer,
+    })
+    setOpenId(null)
+    setConfirmForm(null)
+    flash('明細に確定しました（集計に反映されます）')
     try {
-      await api('/api/candidates', {
-        method: 'PUT',
-        body: JSON.stringify({
-          id: c.id,
-          action: 'confirm',
-          date: confirmForm.date,
-          amount: Number(confirmForm.amount),
-          category: confirmForm.category || undefined,
-          memo: confirmForm.memo,
-          payment_method: confirmForm.payment_method,
-          payer: confirmForm.payer,
-          items: textToItems(confirmForm.itemsText),
-        }),
-      })
-      setOpenId(null)
-      setConfirmForm(null)
-      flash('明細に確定しました（集計に反映されます）')
+      await api('/api/candidates', { method: 'PUT', body: JSON.stringify(payload) })
       load()
     } catch (err) {
       setError(err.message)
+      load()
     }
   }
 
@@ -185,33 +202,57 @@ export default function CandidatesPage() {
   }
 
   const link = async (c, transactionId) => {
-    await api('/api/candidates', {
-      method: 'PUT',
-      body: JSON.stringify({ id: c.id, action: 'link', transactionId }),
-    })
+    patchCandidate(c.id, { status: 'confirmed', linkedTransactionId: transactionId })
     setOpenId(null)
     flash('既存の明細と照合済みにしました')
-    load()
+    try {
+      await api('/api/candidates', {
+        method: 'PUT',
+        body: JSON.stringify({ id: c.id, action: 'link', transactionId }),
+      })
+      load()
+    } catch (err) {
+      setError(err.message)
+      load()
+    }
   }
 
   const dismiss = async (c) => {
     if (!confirm('この候補を却下しますか？（返金・取消・対象外の通知用）')) return
-    await api('/api/candidates', { method: 'PUT', body: JSON.stringify({ id: c.id, action: 'dismiss' }) })
+    patchCandidate(c.id, { status: 'dismissed' })
     setOpenId(null)
-    load()
+    try {
+      await api('/api/candidates', { method: 'PUT', body: JSON.stringify({ id: c.id, action: 'dismiss' }) })
+      load()
+    } catch (err) {
+      setError(err.message)
+      load()
+    }
   }
 
   const reopen = async (c) => {
-    await api('/api/candidates', { method: 'PUT', body: JSON.stringify({ id: c.id, action: 'reopen' }) })
+    patchCandidate(c.id, { status: 'pending', linkedTransactionId: null })
     flash('未記入に戻しました')
-    load()
+    try {
+      await api('/api/candidates', { method: 'PUT', body: JSON.stringify({ id: c.id, action: 'reopen' }) })
+      load()
+    } catch (err) {
+      setError(err.message)
+      load()
+    }
   }
 
   const remove = async (c) => {
     if (!confirm('この候補を削除しますか？')) return
-    await api(`/api/candidates?id=${c.id}`, { method: 'DELETE' })
+    setCandidates((prev) => prev.filter((x) => x.id !== c.id))
     setOpenId(null)
-    load()
+    try {
+      await api(`/api/candidates?id=${c.id}`, { method: 'DELETE' })
+      load()
+    } catch (err) {
+      setError(err.message)
+      load()
+    }
   }
 
   // ---- 一括確定 ----
@@ -220,6 +261,9 @@ export default function CandidatesPage() {
       .filter((c) => checked[c.id])
       .map((c) => ({ id: c.id, category: bulkCategories[c.id] || c.category || undefined }))
     if (entries.length === 0) return
+    const entryIds = new Set(entries.map((e) => e.id))
+    setCandidates((prev) => prev.map((x) => (entryIds.has(x.id) ? { ...x, status: 'confirmed' } : x)))
+    setChecked({})
     try {
       const result = await api('/api/candidates', {
         method: 'PUT',
@@ -229,10 +273,10 @@ export default function CandidatesPage() {
         ? ` / ${result.skipped.length}件はカテゴリー未定などでスキップ`
         : ''
       flash(`${result.confirmed.length}件を確定しました${skippedMsg}`)
-      setChecked({})
       load()
     } catch (err) {
       setError(err.message)
+      load()
     }
   }
 
